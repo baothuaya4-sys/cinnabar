@@ -1,84 +1,45 @@
-name: iOS
+name: iOS assets
 
-# Builds the experimental arm64 iPhone/iPad IPA for iOS packaging changes, for `ios/*` branches
-# (so a fork branch yields an IPA without upstream access) and on demand. The artifact is
-# unsigned and carries no game assets: users inject their own compiled carriers with
-# packaging/ios/add-assets.py, and the sideloading tool signs the IPA with their Apple ID.
+# Builds Cinnabar-assets.zip, the file the iOS app's import screen reads, so assets can be made
+# without a computer. Run it by hand, keep the repository private, and never publish the zip: it
+# holds Mojang-derived files for your own use. Running it confirms you own Minecraft and accept
+# the Minecraft EULA (https://www.minecraft.net/eula), which `make assets` accepts for you.
 on:
-  pull_request:
-    paths:
-      - packaging/ios/**
-      - crates/client-shell/src/ios_scene.rs
-      - .github/workflows/ios.yml
-  push:
-    branches:
-      - ios/**
   workflow_dispatch:
-
-concurrency:
-  group: ios-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
+    inputs:
+      accept_eula:
+        description: I own Minecraft and accept the Minecraft EULA
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
 jobs:
-  ipa:
-    name: Build arm64 IPA
-    runs-on: xcode-27
-    timeout-minutes: 120
-    env:
-      # Parallel codegen without LTO keeps this build affordable.
-      CINNABAR_IOS_PROFILE: play
-      CARGO_INCREMENTAL: "0"
-      FORK_CACHE_PATHS: |
-        ~/.cargo/registry/index
-        ~/.cargo/registry/cache
-        ~/.cargo/git/db
-        ~/.cargo/build
-        target/aarch64-apple-ios
-        ~/go/pkg/mod
-        ~/Library/Caches/go-build
+  assets:
+    name: Build Cinnabar-assets.zip
+    if: ${{ inputs.accept_eula }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
-      - name: Check the UIKit scene delegate registration
-        run: python3 -m unittest discover -s packaging/tests -p test_ios_scene.py
-      - name: Install the pinned Rust toolchain and the iOS target
-        run: |
-          rustup toolchain install
-          rustup target add aarch64-apple-ios
+      - name: Check the packer
+        run: python3 -m unittest discover -s packaging/tests -p test_ios_pack_assets.py
+      - name: Install the pinned Rust toolchain
+        run: rustup toolchain install
       - uses: actions/setup-go@v6
         with:
           go-version: 'stable'
           cache: false
-      # Forks keep their own Rust and Go build cache between `ios/*` pushes, saved even when the
-      # build fails so the next push resumes it. The upstream shared cache has no budget for this
-      # lane (.github/actions/build-cache/budgets.json), so upstream runs skip it.
-      - name: Restore the fork build cache
-        id: cache
-        if: github.repository != 'cinnabar-mc/cinnabar'
-        uses: actions/cache/restore@v5
-        with:
-          path: ${{ env.FORK_CACHE_PATHS }}
-          key: ios-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml', 'core/go.sum') }}-${{ github.sha }}
-          restore-keys: |
-            ios-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml', 'core/go.sum') }}-
-            ios-${{ runner.os }}-
-      - name: Install the icon renderer
-        run: brew install librsvg
-      - name: Build the IPA
-        run: bash packaging/ios/build-ipa.sh
-      - name: Save the fork build cache
-        if: always() && steps.cache.outcome == 'success' && steps.cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v5
-        with:
-          path: ${{ env.FORK_CACHE_PATHS }}
-          key: ${{ steps.cache.outputs.cache-primary-key }}
+      - name: Compile the carriers and fetch the vanilla pack
+        run: make assets
+      - name: Pack the zip
+        run: python3 packaging/ios/pack-assets.py --out target/Cinnabar-assets.zip
       - uses: actions/upload-artifact@v7
         with:
-          name: cinnabar-ios-unsigned
-          path: target/ios/*-unsigned.ipa
+          name: cinnabar-assets
+          path: target/Cinnabar-assets.zip
           if-no-files-found: error
-          retention-days: 14
+          retention-days: 3
