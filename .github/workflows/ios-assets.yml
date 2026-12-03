@@ -1,0 +1,45 @@
+name: iOS assets
+
+# Builds Cinnabar-assets.zip, the file the iOS app's import screen reads, so assets can be made
+# without a computer. Run it by hand, keep the repository private, and never publish the zip: it
+# holds Mojang-derived files for your own use. Running it confirms you own Minecraft and accept
+# the Minecraft EULA (https://www.minecraft.net/eula), which `make assets` accepts for you.
+on:
+  workflow_dispatch:
+    inputs:
+      accept_eula:
+        description: I own Minecraft and accept the Minecraft EULA
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  assets:
+    name: Build Cinnabar-assets.zip
+    if: ${{ inputs.accept_eula }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Check the packer
+        run: python3 -m unittest discover -s packaging/tests -p test_ios_pack_assets.py
+      - name: Install the pinned Rust toolchain
+        run: rustup toolchain install
+      - uses: actions/setup-go@v6
+        with:
+          go-version: 'stable'
+          cache: false
+      - name: Compile the carriers and fetch the vanilla pack
+        run: make assets
+      - name: Pack the zip
+        run: python3 packaging/ios/pack-assets.py --out target/Cinnabar-assets.zip
+      - uses: actions/upload-artifact@v7
+        with:
+          name: cinnabar-assets
+          path: target/Cinnabar-assets.zip
+          if-no-files-found: error
+          retention-days: 3
