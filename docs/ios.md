@@ -31,8 +31,28 @@ Pinned values (bundle id, deployment target, Xcode version) live in
 
 ## Add your assets
 
-The IPA carries no Mojang-derived files. Compile the carriers on your own computer, then copy
-them and the vanilla resource pack into the IPA:
+The IPA carries no Mojang-derived files. Compile the carriers on your own computer, then either
+import them on the device or copy them into the IPA.
+
+### Import on the device
+
+Without assets the app opens an import screen instead of the game. Pack your local assets into
+one zip, move it to the device (AirDrop, iCloud Drive or the Files app), then choose it on that
+screen:
+
+```sh
+make assets
+python packaging/ios/pack-assets.py        # writes Cinnabar-assets.zip
+```
+
+The app unpacks the zip into its own storage and shows the progress; keep it open until it
+reports completion. iOS starts the game's UI loop only once per launch, so close Cinnabar and open
+it again afterwards. The import is kept until the app is deleted, and importing a newer zip
+replaces it. An IPA that already carries assets, as below, skips the screen.
+
+### Inject into the IPA
+
+Copy the carriers and the vanilla resource pack into the IPA instead:
 
 ```sh
 make assets
@@ -78,6 +98,7 @@ keyboard and mouse work only as far as winit's UIKit backend delivers their inpu
 ## Not supported
 
 - Local worlds, mods and anything that needs JIT or a second process.
-- Preparing assets on the device: inject them with `add-assets.py` before sideloading.
+- Preparing assets on the device: import a zip from `pack-assets.py`, or inject them with
+  `add-assets.py` before sideloading.
 - The crash monitor and native crash dumps; Rust panics still write crash folders.
 - Clipboard and opening links. Sign in with the device code on another device.

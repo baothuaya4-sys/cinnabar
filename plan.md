@@ -2263,6 +2263,9 @@ Flathub submission remain incomplete.
   keyboard. Shader packs compile on a background thread on iOS, with cooperative heap and
   time checks; compiler faults can terminate the app. Device acceptance of this path remains open.
   The game window attaches to a single UIKit scene to support iPhone Duo display changes.
+  An IPA without carriers opens a UIKit import screen that unpacks a `pack-assets.py` zip into
+  the app container, instead of exiting; the game starts on the next launch. Device acceptance
+  of the import screen and a same-launch start remain open.
   On-device first-run preparation,
   native crash capture, clipboard, link opening, local worlds and mods (no JIT) remain
   unavailable.

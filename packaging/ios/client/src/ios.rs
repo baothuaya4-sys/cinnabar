@@ -1,10 +1,16 @@
 //! The bundle supplies the read-only resources and the app container the writable roots; the Go
 //! core is linked into this executable and runs in-process.
 
-use std::{fs, io::Write, path::PathBuf};
+use std::{
+    fs,
+    io::Write,
+    path::{Path, PathBuf},
+};
 
 use anyhow::{Context, Result};
-use launcher::install_layout::{InstallLayout, configure_ios};
+use launcher::install_layout::{InstallLayout, configure_ios, vanilla_pack_relative};
+
+use crate::assets_import;
 
 /// Names shared with `packaging/ios/build-ipa.sh` and `add-assets.py`.
 #[derive(serde::Deserialize)]
@@ -17,6 +23,8 @@ struct Runtime {
 unsafe extern "C" {
     /// Returns once the linked Go runtime has initialized (`core/cmd/bedrock-core/embed_ios.go`).
     fn CinnabarCoreInit();
+    /// Runs the resource import screen (`import_ui.m`). UIKit's run loop does not return.
+    fn cinnabar_ios_run_import_ui();
 }
 
 pub(crate) fn main() {
@@ -47,11 +55,8 @@ fn run_client() -> Result<()> {
         .context("the app executable is outside its bundle")?;
     let container =
         PathBuf::from(std::env::var_os("HOME").context("iOS reported no app container directory")?);
-    let layout = InstallLayout::ios(
-        bundle.join(&runtime.resource_dir),
-        &container,
-        executable.clone(),
-    );
+    let resource_root = resource_root(&bundle.join(&runtime.resource_dir), &container);
+    let layout = InstallLayout::ios(resource_root, &container, executable.clone());
     // Bridge endpoints whose socket path would not fit sun_path are relative to the working
     // directory, which must be this private runtime root before any core starts. Go's runtime
     // moves the working directory to the bundle while it initializes on a thread of its own, so
@@ -71,4 +76,41 @@ fn run_client() -> Result<()> {
         })?;
     }
     Ok(())
+}
+
+/// The resource root the game reads. A bundle that carries the carriers and vanilla pack, as
+/// `add-assets.py` makes it, is used in place. Otherwise the root is the container's imported
+/// copy, completed with links to the bundle's shared resources; with nothing imported yet, the
+/// import screen takes over the process until the app is opened again.
+fn resource_root(bundle: &Path, container: &Path) -> PathBuf {
+    let pack_dir = vanilla_pack_relative();
+    if assets_import::has_carriers(bundle, &pack_dir) {
+        return bundle.to_path_buf();
+    }
+    let imported = container.join("Library/Application Support/imported-local");
+    if assets_import::has_carriers(&imported, &pack_dir) {
+        match assets_import::link_shared_resources(bundle, &imported, &pack_dir) {
+            Ok(()) => return imported,
+            Err(error) => {
+                let _ = writeln!(
+                    diagnostics::console::stderr(),
+                    "{} could not link the bundled resources: {error}; importing again",
+                    launcher::PRODUCT_NAME
+                );
+            }
+        }
+    }
+    show_import_screen(imported, pack_dir)
+}
+
+/// Opens the resource import screen, which ends the process's use as a game: iOS runs
+/// UIApplicationMain once, and the game's event loop is what calls it.
+fn show_import_screen(imported: PathBuf, pack_dir: String) -> ! {
+    let _ = fs::create_dir_all(&imported);
+    assets_import::configure(imported, pack_dir);
+    // Keep the exported import entry point linked into the executable for `import_ui.m`.
+    std::hint::black_box(assets_import::cinnabar_ios_import_zip as *const ());
+    // SAFETY: the export takes no arguments and runs UIKit's main loop on this main thread.
+    unsafe { cinnabar_ios_run_import_ui() };
+    std::process::exit(0)
 }

@@ -1,5 +1,9 @@
 //! iOS app entry; elsewhere this program does nothing, so desktop builds still compile it.
 
+// Compiled on the host only so its tests run; only the iOS app calls into it.
+#[cfg(any(target_os = "ios", test))]
+#[cfg_attr(not(target_os = "ios"), allow(dead_code))]
+mod assets_import;
 #[cfg(target_os = "ios")]
 mod ios;
 
