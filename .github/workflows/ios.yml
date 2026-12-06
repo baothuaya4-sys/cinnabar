@@ -70,6 +70,20 @@ jobs:
             ios-${{ runner.os }}-
       - name: Install the icon renderer
         run: brew install librsvg
+      # GitHub's macOS image can carry an older Xcode than runtime.json pins; forks build with the
+      # image's own SDK instead of failing the pin check. Upstream keeps its pinned Xcode.
+      - name: Use the runner's Xcode SDK
+        if: github.repository != 'cinnabar-mc/cinnabar'
+        run: |
+          sdk="$(xcrun --sdk iphoneos --show-sdk-version)"
+          echo "Building with the iPhoneOS $sdk SDK"
+          python3 - "$sdk" <<'PY'
+          import json, sys
+          path = "packaging/ios/runtime.json"
+          pins = json.load(open(path))
+          pins["xcode"] = sys.argv[1]
+          json.dump(pins, open(path, "w"), indent=2)
+          PY
       - name: Build the IPA
         run: bash packaging/ios/build-ipa.sh
       - name: Save the fork build cache
