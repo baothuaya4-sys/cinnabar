@@ -89,27 +89,29 @@ fn resource_root(bundle: &Path, container: &Path) -> PathBuf {
     }
     let imported = container.join("Library/Application Support/imported-local");
     if assets_import::has_carriers(&imported, &pack_dir) {
-        match assets_import::link_shared_resources(bundle, &imported, &pack_dir) {
-            Ok(()) => return imported,
-            Err(error) => {
-                let _ = writeln!(
-                    diagnostics::console::stderr(),
-                    "{} could not link the bundled resources: {error}; importing again",
-                    launcher::PRODUCT_NAME
-                );
-            }
+        // A failed link only loses the bundled shared resources; the imported assets are still
+        // usable, and sending the player back to the import screen would not fix it.
+        if let Err(error) = assets_import::link_shared_resources(bundle, &imported, &pack_dir) {
+            let _ = writeln!(
+                diagnostics::console::stderr(),
+                "{} could not link the bundled resources: {error}",
+                launcher::PRODUCT_NAME
+            );
         }
+        return imported;
     }
-    show_import_screen(imported, pack_dir)
+    let diagnosis = assets_import::describe(bundle, &imported, &pack_dir, "nothing imported yet");
+    show_import_screen(imported, pack_dir, diagnosis)
 }
 
 /// Opens the resource import screen, which ends the process's use as a game: iOS runs
 /// UIApplicationMain once, and the game's event loop is what calls it.
-fn show_import_screen(imported: PathBuf, pack_dir: String) -> ! {
+fn show_import_screen(imported: PathBuf, pack_dir: String, diagnosis: String) -> ! {
     let _ = fs::create_dir_all(&imported);
-    assets_import::configure(imported, pack_dir);
+    assets_import::configure(imported, pack_dir, diagnosis);
     // Keep the exported import entry point linked into the executable for `import_ui.m`.
     std::hint::black_box(assets_import::cinnabar_ios_import_zip as *const ());
+    std::hint::black_box(assets_import::cinnabar_ios_import_diagnosis as *const ());
     // SAFETY: the export takes no arguments and runs UIKit's main loop on this main thread.
     unsafe { cinnabar_ios_run_import_ui() };
     std::process::exit(0)

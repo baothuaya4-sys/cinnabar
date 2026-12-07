@@ -13,6 +13,8 @@ typedef void (*CinnabarImportProgress)(void *context, uint64_t done, uint64_t to
 // Implemented in assets_import.rs.
 extern int cinnabar_ios_import_zip(const char *zipPath, CinnabarImportProgress progress,
                                    void *context, char *error, size_t errorLength);
+// Why the import screen opened; implemented in assets_import.rs.
+extern const char *cinnabar_ios_import_diagnosis(void);
 
 /// Vietnamese for devices whose preferred language is Vietnamese, English otherwise.
 static NSString *Localized(NSString *english, NSString *vietnamese) {
@@ -28,6 +30,8 @@ static NSString *Localized(NSString *english, NSString *vietnamese) {
     UILabel *_status;
     UIProgressView *_progress;
     UIButton *_pick;
+    UIButton *_local;
+    NSString *_localPath;
     UIButton *_close;
     BOOL _busy;
 }
@@ -83,15 +87,28 @@ static void ImportProgress(void *context, uint64_t done, uint64_t total) {
 
     _pick = [self buttonWithTitle:Localized(@"Choose Cinnabar-assets.zip", @"Chọn Cinnabar-assets.zip")
                            filled:YES action:@selector(pickTapped)];
+    UILabel *hint = [self
+        labelWithText:Localized(@"Or copy the zip or IPA into Files > On My iPhone > Cinnabar, then "
+                                @"come back here.",
+                                @"Hoặc chép file zip/IPA vào Tệp > Trên iPhone > Cinnabar, rồi "
+                                @"quay lại đây.")
+                 size:13 weight:UIFontWeightRegular color:muted];
+    _local = [self buttonWithTitle:@"" filled:YES action:@selector(localTapped)];
+    _local.hidden = YES;
     _progress = [[UIProgressView alloc] initWithProgressViewStyle:UIProgressViewStyleDefault];
     _progress.hidden = YES;
     _status = [self labelWithText:@"" size:14 weight:UIFontWeightRegular color:muted];
     _close = [self buttonWithTitle:Localized(@"Close Cinnabar", @"Đóng Cinnabar") filled:NO
                             action:@selector(closeTapped)];
     _close.hidden = YES;
+    UILabel *diagnosis = [self labelWithText:[NSString stringWithUTF8String:cinnabar_ios_import_diagnosis()]
+                                        size:10 weight:UIFontWeightRegular
+                                       color:[UIColor colorWithWhite:0.5 alpha:1.0]];
+    diagnosis.font = [UIFont monospacedSystemFontOfSize:10 weight:UIFontWeightRegular];
 
     UIStackView *stack = [[UIStackView alloc]
-        initWithArrangedSubviews:@[ title, body, _pick, _progress, _status, _close ]];
+        initWithArrangedSubviews:@[ title, body, _pick, hint, _local, _progress, _status, _close,
+                                    diagnosis ]];
     stack.axis = UILayoutConstraintAxisVertical;
     stack.spacing = 14;
     stack.translatesAutoresizingMaskIntoConstraints = NO;
@@ -118,6 +135,50 @@ static void ImportProgress(void *context, uint64_t done, uint64_t total) {
                                                        constant:-20],
         preferredWidth,
     ]];
+    [[NSNotificationCenter defaultCenter] addObserver:self
+                                             selector:@selector(refreshLocal)
+                                                 name:UIApplicationDidBecomeActiveNotification
+                                               object:nil];
+    [self refreshLocal];
+}
+
+/// Offers the newest zip or IPA in the app's Documents folder, which the Files app shows under
+/// On My iPhone > Cinnabar. It needs no file picker.
+- (void)refreshLocal {
+    if (_busy) {
+        return;
+    }
+    NSString *documents =
+        NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
+    NSFileManager *manager = [NSFileManager defaultManager];
+    NSString *newest = nil;
+    NSDate *newestDate = nil;
+    for (NSString *name in [manager contentsOfDirectoryAtPath:documents error:nil]) {
+        NSString *extension = name.pathExtension.lowercaseString;
+        if (![extension isEqualToString:@"zip"] && ![extension isEqualToString:@"ipa"]) {
+            continue;
+        }
+        NSString *path = [documents stringByAppendingPathComponent:name];
+        NSDate *date = [manager attributesOfItemAtPath:path error:nil].fileModificationDate;
+        if (newest == nil || [date compare:newestDate] == NSOrderedDescending) {
+            newest = path;
+            newestDate = date;
+        }
+    }
+    _localPath = newest;
+    _local.hidden = newest == nil;
+    if (newest != nil) {
+        UIButtonConfiguration *configuration = _local.configuration;
+        configuration.title = [NSString
+            stringWithFormat:Localized(@"Import %@", @"Nhập %@"), newest.lastPathComponent];
+        _local.configuration = configuration;
+    }
+}
+
+- (void)localTapped {
+    if (!_busy && _localPath != nil) {
+        [self startImportAtPath:_localPath scopedURL:nil];
+    }
 }
 
 - (void)pickTapped {
@@ -126,7 +187,7 @@ static void ImportProgress(void *context, uint64_t done, uint64_t total) {
     }
     // Open in place: the pack is large, and a copy would need the free space twice.
     UIDocumentPickerViewController *picker =
-        [[UIDocumentPickerViewController alloc] initForOpeningContentTypes:@[ UTTypeZIP ]
+        [[UIDocumentPickerViewController alloc] initForOpeningContentTypes:@[ UTTypeItem ]
                                                                     asCopy:NO];
     picker.delegate = self;
     picker.allowsMultipleSelection = NO;
@@ -141,12 +202,14 @@ static void ImportProgress(void *context, uint64_t done, uint64_t total) {
     didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
     NSURL *url = urls.firstObject;
     if (url != nil) {
-        [self startImport:url];
+        BOOL scoped = [url startAccessingSecurityScopedResource];
+        [self startImportAtPath:url.path scopedURL:scoped ? url : nil];
     }
 }
 
-- (void)startImport:(NSURL *)url {
+- (void)startImportAtPath:(NSString *)path scopedURL:(NSURL *)scopedURL {
     _busy = YES;
+    _local.enabled = NO;
     _pick.enabled = NO;
     _close.hidden = YES;
     _progress.progress = 0;
@@ -154,14 +217,11 @@ static void ImportProgress(void *context, uint64_t done, uint64_t total) {
     _status.text = Localized(@"Importing… keep Cinnabar open.", @"Đang nhập… hãy giữ Cinnabar mở.");
     [UIApplication sharedApplication].idleTimerDisabled = YES;
 
-    BOOL scoped = [url startAccessingSecurityScopedResource];
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         char error[1024] = {0};
-        int result = cinnabar_ios_import_zip(url.fileSystemRepresentation, ImportProgress,
+        int result = cinnabar_ios_import_zip(path.fileSystemRepresentation, ImportProgress,
                                              (__bridge void *)self, error, sizeof error);
-        if (scoped) {
-            [url stopAccessingSecurityScopedResource];
-        }
+        [scopedURL stopAccessingSecurityScopedResource];
         NSString *message = [NSString stringWithUTF8String:error];
         dispatch_async(dispatch_get_main_queue(), ^{
             [self finishWithResult:result message:message];
@@ -178,6 +238,7 @@ static void ImportProgress(void *context, uint64_t done, uint64_t total) {
 
 - (void)finishWithResult:(int)result message:(NSString *)message {
     _busy = NO;
+    _local.enabled = YES;
     [UIApplication sharedApplication].idleTimerDisabled = NO;
     if (result == 0) {
         _progress.progress = 1;

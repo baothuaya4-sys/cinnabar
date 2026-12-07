@@ -45,6 +45,11 @@ make assets
 python packaging/ios/pack-assets.py        # writes Cinnabar-assets.zip
 ```
 
+If the file picker does not respond, copy the zip (or an IPA that already carries assets) into
+Files > On My iPhone > Cinnabar instead; the screen then offers an Import button for it. The
+screen's last lines say what the bundle and the imported copy hold, which helps when the game
+still does not start.
+
 The app unpacks the zip into its own storage and shows the progress; keep it open until it
 reports completion. iOS starts the game's UI loop only once per launch, so close Cinnabar and open
 it again afterwards. The import is kept until the app is deleted, and importing a newer zip

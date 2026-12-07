@@ -30,10 +30,52 @@ struct Target {
 }
 
 static TARGET: OnceLock<Target> = OnceLock::new();
+static DIAGNOSIS: OnceLock<std::ffi::CString> = OnceLock::new();
 
-/// Records the writable resource root and the vanilla pack path below it for the import screen.
-pub(crate) fn configure(root: PathBuf, pack_dir: String) {
+/// Records the writable resource root and the vanilla pack path below it for the import screen,
+/// with the account of why the import screen opened.
+pub(crate) fn configure(root: PathBuf, pack_dir: String, diagnosis: String) {
     let _ = TARGET.set(Target { root, pack_dir });
+    let text = std::ffi::CString::new(diagnosis.replace('\0', " ")).unwrap_or_default();
+    let _ = DIAGNOSIS.set(text);
+}
+
+/// The NUL-terminated account of why the import screen opened, valid for the process's life.
+#[unsafe(no_mangle)]
+pub extern "C" fn cinnabar_ios_import_diagnosis() -> *const c_char {
+    DIAGNOSIS.get().map_or(c"".as_ptr(), |text| text.as_ptr())
+}
+
+/// A one-line account of what the bundle and the imported root hold, shown on the import screen
+/// so a screenshot says why the game did not start.
+pub(crate) fn describe(bundle: &Path, imported: &Path, pack_dir: &str, link: &str) -> String {
+    let count = |root: &Path, relative: &str| count_files(&root.join(relative));
+    format!(
+        "bundle {}: carriers {}, pack {}\nimported: carriers {}, pack {}\nlink: {link}",
+        bundle.display(),
+        count(bundle, COMPILED_DIR),
+        count(bundle, pack_dir),
+        count(imported, COMPILED_DIR),
+        count(imported, pack_dir),
+    )
+}
+
+/// The number of regular files below `directory`, following symlinks.
+fn count_files(directory: &Path) -> usize {
+    let Ok(entries) = fs::read_dir(directory) else {
+        return 0;
+    };
+    entries
+        .flatten()
+        .map(|entry| {
+            let path = entry.path();
+            match fs::metadata(&path) {
+                Ok(meta) if meta.is_file() => 1,
+                Ok(meta) if meta.is_dir() => count_files(&path),
+                _ => 0,
+            }
+        })
+        .sum()
 }
 
 /// Whether `root` holds the carriers and the vanilla pack the client requires at startup.
@@ -91,10 +133,10 @@ fn link_directory(base: &Path, directory: &Path, root: &Path, skipped: &[&str]) 
     Ok(())
 }
 
-/// The path of an archive entry below the resource root, tolerating up to two wrapper
-/// directories such as `.local/` or the zipped folder's own name.
+/// The path of an archive entry below the resource root, tolerating up to four wrapper
+/// directories such as `.local/`, the zipped folder's own name or an IPA's `Payload/App.app/local/`.
 fn relative_to_root(name: &Path, wanted: &[&str]) -> Option<PathBuf> {
-    (0..=2).find_map(|skip| {
+    (0..=4).find_map(|skip| {
         let rest: PathBuf = name.components().skip(skip).collect();
         wanted
             .iter()
@@ -105,12 +147,23 @@ fn relative_to_root(name: &Path, wanted: &[&str]) -> Option<PathBuf> {
 
 /// Extracts the carriers and pack from `zip_path` into `root`, replacing what an earlier import
 /// left there only after the whole archive has been written. `progress` receives the bytes
-/// written so far and the total. Returns the number of files imported.
+/// written so far and the total. Returns the number of files imported. A zip that holds nothing
+/// but another zip or IPA, as a downloaded CI artifact does, is unwrapped once.
 pub(crate) fn import_zip(
     zip_path: &Path,
     root: &Path,
     pack_dir: &str,
     progress: &mut dyn FnMut(u64, u64),
+) -> Result<usize> {
+    import_archive(zip_path, root, pack_dir, progress, true)
+}
+
+fn import_archive(
+    zip_path: &Path,
+    root: &Path,
+    pack_dir: &str,
+    progress: &mut dyn FnMut(u64, u64),
+    allow_nested: bool,
 ) -> Result<usize> {
     let wanted = [COMPILED_DIR, pack_dir];
     let file = File::open(zip_path).with_context(|| format!("open {}", zip_path.display()))?;
@@ -118,6 +171,8 @@ pub(crate) fn import_zip(
         .context("the chosen file is not a readable zip archive")?;
 
     let mut entries = Vec::new();
+    let mut nested = Vec::new();
+    let mut seen = Vec::new();
     let mut total = 0u64;
     for index in 0..archive.len() {
         let entry = archive
@@ -129,16 +184,42 @@ pub(crate) fn import_zip(
         let Some(name) = entry.enclosed_name() else {
             bail!("the zip holds an unsafe path: {}", entry.name());
         };
+        if seen.len() < 3 {
+            seen.push(entry.name().to_owned());
+        }
         if let Some(relative) = relative_to_root(&name, &wanted) {
             total += entry.size();
             entries.push((index, relative));
+        } else if is_archive_name(&name) {
+            nested.push(index);
         }
+    }
+    if entries.is_empty() && allow_nested && nested.len() == 1 {
+        let unwrapping = scratch_dir(root, "unwrapping");
+        let _ = fs::remove_dir_all(&unwrapping);
+        fs::create_dir_all(&unwrapping)
+            .with_context(|| format!("create {}", unwrapping.display()))?;
+        let inner = unwrapping.join("inner-archive");
+        let outcome = (|| -> Result<usize> {
+            let mut entry = archive
+                .by_index(nested[0])
+                .context("read the zip inside the zip")?;
+            let mut out =
+                File::create(&inner).with_context(|| format!("create {}", inner.display()))?;
+            io::copy(&mut entry, &mut out)
+                .context("unpack the zip inside the zip; is the device storage full?")?;
+            drop(out);
+            import_archive(&inner, root, pack_dir, progress, false)
+        })();
+        let _ = fs::remove_dir_all(&unwrapping);
+        return outcome;
     }
     for dir in wanted {
         if !entries.iter().any(|(_, path)| path.starts_with(dir)) {
             bail!(
-                "the zip has no files under {dir}; create it with packaging/ios/pack-assets.py \
-                 after running `make assets`"
+                "the zip has no files under {dir} (it starts with: {}); create it with \
+                 packaging/ios/pack-assets.py after running `make assets`",
+                seen.join(", ")
             );
         }
     }
@@ -154,9 +235,23 @@ pub(crate) fn import_zip(
     Ok(entries.len())
 }
 
+fn is_archive_name(name: &Path) -> bool {
+    name.extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| {
+            extension.eq_ignore_ascii_case("zip") || extension.eq_ignore_ascii_case("ipa")
+        })
+}
+
 fn staging_dir(root: &Path) -> PathBuf {
+    scratch_dir(root, "importing")
+}
+
+/// A sibling of `root` for temporary files, so they share its volume and a rename stays atomic.
+fn scratch_dir(root: &Path, suffix: &str) -> PathBuf {
     let mut name = root.file_name().unwrap_or_default().to_os_string();
-    name.push(".importing");
+    name.push(".");
+    name.push(suffix);
     root.with_file_name(name)
 }
 
@@ -305,6 +400,38 @@ mod tests {
             writer.write_all(name.as_bytes()).expect("write entry");
         }
         writer.finish().expect("finish zip");
+    }
+
+    fn write_zip_bytes(path: &Path, entries: &[(&str, Vec<u8>)]) {
+        let mut writer = zip::ZipWriter::new(File::create(path).expect("create zip"));
+        let options = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored);
+        for (name, bytes) in entries {
+            writer.start_file(*name, options).expect("start entry");
+            writer.write_all(bytes).expect("write entry");
+        }
+        writer.finish().expect("finish zip");
+    }
+
+    #[test]
+    fn imports_from_an_assets_ipa_and_from_a_zip_inside_a_zip() {
+        let dir = scratch();
+        let inner = dir.join("inner.zip");
+        write_zip(
+            &inner,
+            &[
+                "Payload/Cinnabar.app/local/assets/compiled/world.bin",
+                &format!("Payload/Cinnabar.app/local/{PACK}/pack_icon.png"),
+            ],
+        );
+        let outer = dir.join("artifact.zip");
+        write_zip_bytes(
+            &outer,
+            &[("Cinnabar-assets.ipa", fs::read(&inner).expect("read inner"))],
+        );
+        let root = dir.join("local");
+        import_zip(&outer, &root, PACK, &mut |_, _| {}).expect("import");
+        assert!(has_carriers(&root, PACK));
     }
 
     #[test]
